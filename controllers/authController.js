@@ -1,8 +1,17 @@
 import User from "../models/user.js";
 import bcrypt from "bcrypt";
 import jwt from "jsonwebtoken";
-import RefreshToken from "../models/refreshToken.js";
 import { getIO } from "../utils/socket-io.js";
+import {
+  REFRESH_TOKEN_TTL_MS,
+  SessionStoreUnavailableError,
+  saveRefreshToken,
+  isRefreshTokenActive,
+  rotateRefreshToken,
+  revokeRefreshToken,
+  revokeAllRefreshTokens,
+  countActiveSessions,
+} from "../utils/refreshTokenStore.js";
 
 const COOKIE_OPTIONS = {
   httpOnly: true,
@@ -11,23 +20,41 @@ const COOKIE_OPTIONS = {
 };
 
 const ACCESS_TOKEN_TTL_MS = 15 * 60 * 1000; // 15 min
-const REFRESH_TOKEN_TTL_DAYS = 7;
-const REFRESH_TOKEN_TTL_MS = REFRESH_TOKEN_TTL_DAYS * 24 * 60 * 60 * 1000; // 7 days
 
-const refreshToken_Expires = () =>
-  new Date(Date.now() + REFRESH_TOKEN_TTL_MS);
+const sessionStoreDown = (res) =>
+  res
+    .status(503)
+    .json({ message: "Session service temporarily unavailable, try again" });
 
+const setAuthCookies = (res, accessToken, refreshToken) => {
+  res.cookie("accessToken", accessToken, {
+    ...COOKIE_OPTIONS,
+    maxAge: ACCESS_TOKEN_TTL_MS,
+  });
+  res.cookie("refreshToken", refreshToken, {
+    ...COOKIE_OPTIONS,
+    maxAge: REFRESH_TOKEN_TTL_MS, // identical to the Redis expiry
+  });
+};
+
+// ------------------------------------------------------------
+// SIGN UP
+// ------------------------------------------------------------
 export const userSignUp = async (req, res) => {
   try {
     const { full_name, email, password } = req.body;
-    const userIP = req.ip;
 
-    if (!full_name || !email || !password) {
+    if (
+      !full_name ||
+      typeof email !== "string" ||
+      typeof password !== "string" ||
+      !email ||
+      !password
+    ) {
       return res.status(400).json({ message: "Invalid crediancials" });
     }
 
     const exsistingUser = await User.findOne({ email: email });
-
     if (exsistingUser) {
       return res.status(400).json({ message: "User already exsist" });
     }
@@ -45,41 +72,42 @@ export const userSignUp = async (req, res) => {
 
     const newUser = await user.save();
 
-    await RefreshToken.findOneAndUpdate(
-      { userId: newUser._id },
-      {
-        $push: { token: refreshToken },
-        $set: { ip: userIP, expiresAt: refreshToken_Expires() },
-      },
-      { upsert: true, returnDocument: "after" },
-    );
+    // Redis only - no RefreshToken collection write
+    await saveRefreshToken(newUser._id, refreshToken);
 
-    res.cookie("accessToken", accessToken, {
-      ...COOKIE_OPTIONS,
-      maxAge: ACCESS_TOKEN_TTL_MS,
-    });
-
-    res.cookie("refreshToken", refreshToken, {
-      ...COOKIE_OPTIONS,
-      maxAge: REFRESH_TOKEN_TTL_MS,
-    });
+    setAuthCookies(res, accessToken, refreshToken);
 
     newUser.password = undefined;
-
     res.status(201).json({ user: newUser });
   } catch (err) {
+    if (err instanceof SessionStoreUnavailableError) {
+      // Account exists at this point; user can simply log in again.
+      return res.status(503).json({
+        message:
+          "Account created, but session service is unavailable. Please log in.",
+      });
+    }
     res.status(400).json({ message: "User Creating failed " + err.message });
   }
 };
 
+// ------------------------------------------------------------
+// LOGIN
+// ------------------------------------------------------------
 export const userLogIn = async (req, res) => {
   try {
     const { email, password } = req.body;
-    const userIP = req.ip;
+
+    // Reject non-string input (blocks NoSQL operator injection like {"$ne":""})
+    if (typeof email !== "string" || typeof password !== "string") {
+      return res.status(400).json({ message: "Invalid Inputs" });
+    }
+
     const user = await User.findOne({ email: email }).select("-__v");
     if (!user) {
       return res.status(404).json({ message: "User not found !" });
     }
+
     const isMatch = await user.verifyPassword(password);
     if (!isMatch) {
       return res.status(400).json({ message: "Invalid Inputs" });
@@ -90,50 +118,47 @@ export const userLogIn = async (req, res) => {
 
     await user.save();
 
-    await RefreshToken.findOneAndUpdate(
-      { userId: user._id },
-      {
-        $push: { token: refreshToken },
-        $set: { ip: userIP, expiresAt: refreshToken_Expires() },
-      },
-      { upsert: true, returnDocument: "after" }, // upsert is a database operation that inserts a new row if a record does not exist or updates the existing row if it already matches a unique key or index.
-    );
+    await saveRefreshToken(user._id, refreshToken);
 
-    res.cookie("accessToken", accessToken, {
-      ...COOKIE_OPTIONS,
-      maxAge: ACCESS_TOKEN_TTL_MS,
-    });
-
-    res.cookie("refreshToken", refreshToken, {
-      ...COOKIE_OPTIONS,
-      maxAge: REFRESH_TOKEN_TTL_MS,
-    });
+    setAuthCookies(res, accessToken, refreshToken);
 
     user.password = undefined;
     user.__v = undefined;
     res.status(200).json({ user: user });
   } catch (err) {
+    if (err instanceof SessionStoreUnavailableError)
+      return sessionStoreDown(res);
     res.status(500).json({ message: "Internal server error" });
   }
 };
 
+// ------------------------------------------------------------
+// LOGOUT (current session)
+// ------------------------------------------------------------
 export const userLogout = async (req, res) => {
   try {
-    const userId = req.user?._id;
     const incomingRefreshToken = req.cookies?.refreshToken;
 
-    if (userId && incomingRefreshToken) {
-      await RefreshToken.updateOne(
-        { userId: userId },
-        { $pull: { token: incomingRefreshToken } },
-      );
+    // Prefer the authenticated user; fall back to the (unverified) id inside the
+    // refresh token so logout still revokes when the access token has expired.
+    // Safe: we only ever delete sha256(thisExactToken) from that user's set, so
+    // a forged id can't revoke anyone else's session.
+    let userId = req.user?._id;
+    if (!userId && incomingRefreshToken) {
+      userId = jwt.decode(incomingRefreshToken)?._id;
     }
 
     res.clearCookie("accessToken", COOKIE_OPTIONS);
     res.clearCookie("refreshToken", COOKIE_OPTIONS);
 
+    if (userId && incomingRefreshToken) {
+      await revokeRefreshToken(userId, incomingRefreshToken);
+    }
+
     res.json({ message: "Logout Successfull" });
   } catch (err) {
+    if (err instanceof SessionStoreUnavailableError)
+      return sessionStoreDown(res);
     res.status(500).json({ message: "Internal server error" });
   }
 };
@@ -150,8 +175,7 @@ export const userProfile = async (req, res) => {
 
     const userId = user._id;
 
-    const sessionDoc = await RefreshToken.findOne({ userId: userId });
-    const total_session = sessionDoc ? sessionDoc.token.length : 0;
+    const total_session = await countActiveSessions(userId);
 
     // Never leak sensitive fields to the client
     user.password = undefined;
@@ -165,6 +189,9 @@ export const userProfile = async (req, res) => {
   }
 };
 
+// ------------------------------------------------------------
+// REFRESH ACCESS TOKEN (rotation, Redis only for the token itself)
+// ------------------------------------------------------------
 export const refreshAccessToken = async (req, res) => {
   try {
     const incomingRefreshToken = req.cookies?.refreshToken;
@@ -189,13 +216,10 @@ export const refreshAccessToken = async (req, res) => {
       return res.status(401).json({ message: "Invalid token payload" });
     }
 
-    // Find the doc ONLY if it actually contains this exact token
-    const refreshTokenDoc = await RefreshToken.findOne({
-      userId,
-      token: incomingRefreshToken,
-    });
-
-    if (!refreshTokenDoc) {
+    // 1) Cheap Redis check first: revoked / replayed / already-rotated tokens
+    //    are rejected here and never touch MongoDB.
+    const active = await isRefreshTokenActive(userId, incomingRefreshToken);
+    if (!active) {
       return res
         .status(401)
         .json({ message: "Refresh token not found or already used" });
@@ -209,31 +233,34 @@ export const refreshAccessToken = async (req, res) => {
     const newAccessToken = user.getAccessToken();
     const newRefreshToken = user.getRefreshToken();
 
-    // Rotate: remove old token, add new one
-    refreshTokenDoc.token = refreshTokenDoc.token.filter(
-      (t) => t !== incomingRefreshToken,
+    // 2) Atomic rotate (Lua): old token removed + new token added with a fresh
+    //    7-day expiry in a single step. If a concurrent request already used
+    //    the old token, this returns false and only one request wins.
+    const rotated = await rotateRefreshToken(
+      userId,
+      incomingRefreshToken,
+      newRefreshToken,
     );
-    refreshTokenDoc.token.push(newRefreshToken);
-    refreshTokenDoc.expiresAt = refreshToken_Expires(); // refresh sliding expiry
-    await refreshTokenDoc.save();
+    if (!rotated) {
+      return res
+        .status(401)
+        .json({ message: "Refresh token not found or already used" });
+    }
 
-    res.cookie("accessToken", newAccessToken, {
-      ...COOKIE_OPTIONS,
-      maxAge: ACCESS_TOKEN_TTL_MS,
-    });
-
-    res.cookie("refreshToken", newRefreshToken, {
-      ...COOKIE_OPTIONS,
-      maxAge: REFRESH_TOKEN_TTL_MS,
-    });
+    setAuthCookies(res, newAccessToken, newRefreshToken);
 
     return res.status(200).json({ message: "Access token refreshed" });
   } catch (err) {
+    if (err instanceof SessionStoreUnavailableError)
+      return sessionStoreDown(res);
     console.error("Refresh error:", err);
     return res.status(500).json({ message: "Internal server error" });
   }
 };
 
+// ------------------------------------------------------------
+// LOGOUT ALL SESSIONS
+// ------------------------------------------------------------
 export const logoutAllSessions = async (req, res) => {
   try {
     const userId = req.user?._id;
@@ -242,12 +269,10 @@ export const logoutAllSessions = async (req, res) => {
       return res.status(401).json({ message: "Unauthorized" });
     }
 
-    const deleteToken = await RefreshToken.deleteOne({
-      userId: userId,
-    });
-    if (deleteToken.deletedCount === 0) {
-      return res.status(404).json({ message: "Tokens not found !" });
-    }
+    // Revoke every refresh token (Redis), then invalidate live access tokens.
+    // No longer returns 404 when there were no refresh tokens: access tokens
+    // must still be invalidated in that case.
+    await revokeAllRefreshTokens(userId);
 
     await User.findByIdAndUpdate(userId, {
       tokenValidAfter: new Date(),
@@ -258,16 +283,17 @@ export const logoutAllSessions = async (req, res) => {
 
     try {
       const io = getIO();
-      io.to(userId.toString()).emit("force-logout"); // room name = userId.toString() (aapke socket file ke hisaab se)
+      io.to(userId.toString()).emit("force-logout");
     } catch (socketErr) {
       console.error("Socket emit failed:", socketErr.message);
-      // socket fail hone par bhi logout API fail nahi honi chahiye
     }
 
     return res
       .status(200)
       .json({ message: "Logout successfull from all sessions" });
   } catch (err) {
+    if (err instanceof SessionStoreUnavailableError)
+      return sessionStoreDown(res);
     console.error("logoutAllSessions error:", err);
     return res.status(500).json({ message: "Internal server error" });
   }
