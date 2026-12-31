@@ -166,6 +166,7 @@ export const buildAgentGraph = (req) => {
   const workflow = new StateGraph(MessagesAnnotation)
     .addNode("agent", callModel)
     .addNode("tools", toolNode)
+
     .addEdge("__start__", "agent")
     .addConditionalEdges("agent", shouldContinue)
     .addEdge("tools", "agent");
@@ -203,7 +204,7 @@ export const summarizeAgentRun = (values) => {
   const lastMessage = messages[messages.length - 1];
 
   return {
-    answerText: normalizeAnswer(lastMessage?.content || ""),
+    answerText: normalizeAnswer(lastMessage?.text || ""),
     usedToolsName: collectUsedToolNames(messages),
     messages,
   };

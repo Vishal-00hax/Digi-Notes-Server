@@ -1,9 +1,9 @@
-import { ChatOpenAI } from "@langchain/openai";
+import { ChatGoogle } from "@langchain/google";
 import OpenAI from "openai";
 // import { tool } from "@langchain/core/tools";
 // import { string, z } from "zod";
 
-export const llm = new ChatOpenAI({
+export const llm = new ChatGoogle({
   apiKey: process.env.GEMINI_API_KEY,
   configuration: {
     baseURL: process.env.GEMINI_BASE_URL,
